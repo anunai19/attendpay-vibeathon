@@ -50,6 +50,8 @@ export default function AttendanceView({ user }) {
   const [cameraError, setCameraError] = useState('');
   const [cameraReady, setCameraReady] = useState(false);
   const [submittingSnap, setSubmittingSnap] = useState(false);
+  const [cameraDevices, setCameraDevices] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
@@ -94,10 +96,17 @@ export default function AttendanceView({ user }) {
     return () => stopCameraStream();
   }, []);
 
-  async function openCamera(mode) {
+  function pickPreferredCamera(devices) {
+    const virtualRe = /phone link|virtual|obs|iriun|droidcam|manycam|epoccam|snap camera|ndi/i;
+    const builtInRe = /integrated|built-in|facetime|webcam|hd camera|usb|chicony|realtek|bison|asus|hp|dell|lenovo/i;
+    const real = devices.filter((d) => !virtualRe.test(d.label || ''));
+    return real.find((d) => builtInRe.test(d.label || '')) || real[0] || devices[0];
+  }
+
+  async function startCameraStream(deviceId = '') {
+    stopCameraStream();
     setCameraError('');
     setCameraReady(false);
-    setCameraModal({ open: true, mode });
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError('Camera is not supported in this browser. Use the standard check-in button instead.');
@@ -105,19 +114,45 @@ export default function AttendanceView({ user }) {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
+      const constraints = deviceId
+        ? { video: { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }
+        : { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false };
+
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
         setCameraReady(true);
       }
+
+      // Enumerate devices after permission is granted so labels are populated
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = allDevices.filter((d) => d.kind === 'videoinput');
+      setCameraDevices(videoInputs);
+
+      const activeTrack = stream.getVideoTracks()[0];
+      const activeSettingsId = activeTrack?.getSettings?.().deviceId || '';
+      const activeLabel = activeTrack?.label || '';
+
+      // If browser picked a Phone Link / virtual camera by default on first open, auto-switch to real webcam
+      if (!deviceId && videoInputs.length > 1 && /phone link|virtual|obs|iriun|droidcam/i.test(activeLabel)) {
+        const preferred = pickPreferredCamera(videoInputs);
+        if (preferred && preferred.deviceId !== activeSettingsId) {
+          setSelectedDeviceId(preferred.deviceId);
+          return startCameraStream(preferred.deviceId);
+        }
+      }
+
+      setSelectedDeviceId(deviceId || activeSettingsId || videoInputs[0]?.deviceId || '');
     } catch {
       setCameraError('Camera permission denied or no webcam found. You can still use the standard Check-In / Check-Out button.');
     }
+  }
+
+  async function openCamera(mode) {
+    setCameraModal({ open: true, mode });
+    await startCameraStream('');
   }
 
   function closeCamera() {
@@ -397,6 +432,27 @@ export default function AttendanceView({ user }) {
                 Demo verification snapshot {includeLocation ? '+ optional GPS proof' : ''} only — no biometric face matching stored.
               </span>
             </div>
+
+            {cameraDevices.length > 1 && (
+              <div className="field" style={{ marginBottom: '0.7rem' }}>
+                <label htmlFor="camera-select">Select Camera Device</label>
+                <select
+                  id="camera-select"
+                  className="select"
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    setSelectedDeviceId(e.target.value);
+                    startCameraStream(e.target.value);
+                  }}
+                >
+                  {cameraDevices.map((d, idx) => (
+                    <option key={d.deviceId || idx} value={d.deviceId}>
+                      {d.label || `Camera ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div
               style={{
