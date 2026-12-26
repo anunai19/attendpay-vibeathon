@@ -69,23 +69,27 @@ export function calculateEmployeePayrollPreview(employee, periodMonth) {
       other_deduction: 0,
       deductions: 0,
       attendance_lop_deduction: 0,
+      deduction_reasons: [],
       net_pay: 0,
       has_salary_setup: false,
       is_demo: true,
     };
   }
 
-  // Gather attendance records in the period
-  const attRows = db
+  // Gather detailed attendance rows in the period for both counts and itemized reasons
+  const detailedAtt = db
     .prepare(
-      `SELECT status, COUNT(*) AS cnt
+      `SELECT work_date, check_in, check_out, status, notes
        FROM attendance
        WHERE employee_id = ? AND work_date BETWEEN ? AND ?
-       GROUP BY status`
+       ORDER BY work_date ASC`
     )
     .all(employee.id, start, end);
 
-  const counts = Object.fromEntries(attRows.map((r) => [r.status, r.cnt]));
+  const counts = {};
+  for (const row of detailedAtt) {
+    counts[row.status] = (counts[row.status] || 0) + 1;
+  }
   const presentDays = (counts.present || 0) + (counts.late || 0) + (counts.half_day || 0) * 0.5;
   const halfDayAbsence = (counts.half_day || 0) * 0.5;
   const recordedAbsentDays = (counts.absent || 0) + halfDayAbsence;
@@ -93,7 +97,7 @@ export function calculateEmployeePayrollPreview(employee, periodMonth) {
   // Gather approved leave overlapping this month
   const approvedLeaves = db
     .prepare(
-      `SELECT lr.start_date, lr.end_date, lr.total_days, lt.is_paid
+      `SELECT lr.start_date, lr.end_date, lr.total_days, lr.reason, lt.is_paid, lt.name AS leave_type_name
        FROM leave_requests lr
        JOIN leave_types lt ON lt.id = lr.leave_type_id
        WHERE lr.employee_id = ?
@@ -131,6 +135,39 @@ export function calculateEmployeePayrollPreview(employee, periodMonth) {
   const totalDeductions = round2(fixedDeductions + attendanceLopDeduction);
   const netPay = round2(Math.max(0, grossPay - totalDeductions));
 
+  // Itemized LOP deduction reasons by date
+  const deductionReasons = [];
+  for (const row of detailedAtt) {
+    if (row.status === 'absent') {
+      deductionReasons.push({
+        date: row.work_date,
+        type: 'absent',
+        days: 1,
+        amount: round2(dailyRate * 1),
+        reason: row.notes || 'Unplanned absence (1.0 day LOP)',
+      });
+    } else if (row.status === 'half_day') {
+      deductionReasons.push({
+        date: row.work_date,
+        type: 'half_day',
+        days: 0.5,
+        amount: round2(dailyRate * 0.5),
+        reason: row.notes || 'Half-day shift (< 4h worked, 0.5 day LOP)',
+      });
+    }
+  }
+  for (const lr of approvedLeaves) {
+    if (!lr.is_paid) {
+      deductionReasons.push({
+        date: lr.start_date === lr.end_date ? lr.start_date : `${lr.start_date} → ${lr.end_date}`,
+        type: 'unpaid_leave',
+        days: Number(lr.total_days),
+        amount: round2(dailyRate * Number(lr.total_days)),
+        reason: `Approved ${lr.leave_type_name}${lr.reason ? `: ${lr.reason}` : ''}`,
+      });
+    }
+  }
+
   return {
     employee_id: employee.id,
     employee_code: employee.employee_code,
@@ -154,6 +191,7 @@ export function calculateEmployeePayrollPreview(employee, periodMonth) {
     other_deduction: otherDed,
     fixed_deductions: fixedDeductions,
     attendance_lop_deduction: attendanceLopDeduction,
+    deduction_reasons: deductionReasons,
     deductions: totalDeductions,
     net_pay: netPay,
     has_salary_setup: true,

@@ -82,6 +82,10 @@ export default function PayrollView({ user }) {
   <div class="row"><span>Other Deduction</span><span>₹${slip.other_deduction}</span></div>
   <div class="row"><span>Attendance / Unpaid Leave LOP</span><span>₹${slip.attendance_lop_deduction}</span></div>
   <div class="row"><strong>Total Deductions</strong><strong>₹${slip.deductions}</strong></div>
+  ${(slip.deduction_reasons && slip.deduction_reasons.length > 0)
+    ? `<h3>Itemized LOP Deduction Reasons</h3>` +
+      slip.deduction_reasons.map((r) => `<div class="row"><span><strong>${r.date}</strong> — ${r.reason} (${r.days}d)</span><span>-₹${r.amount}</span></div>`).join('')
+    : `<p style="font-size:12px;color:#475569;margin-top:12px;">No attendance or unpaid leave LOP deductions for this month.</p>`}
   <div class="total"><span>Estimated Net Pay (DEMO)</span><span>₹${slip.net_pay}</span></div>
 </body>
 </html>`;
@@ -199,7 +203,14 @@ export default function PayrollView({ user }) {
                     </td>
                     <td>{formatINR(item.gross_pay)}</td>
                     <td>{formatINR(item.fixed_deductions)}</td>
-                    <td>{formatINR(item.attendance_lop_deduction)}</td>
+                    <td>
+                      <div>{formatINR(item.attendance_lop_deduction)}</div>
+                      {item.deduction_reasons?.length > 0 && (
+                        <div style={{ fontSize: '0.72rem', color: '#b45309', fontWeight: 600 }}>
+                          {item.deduction_reasons.length} reason(s)
+                        </div>
+                      )}
+                    </td>
                     <td><strong style={{ color: '#4338ca' }}>{formatINR(item.net_pay)}</strong></td>
                     <td>
                       <button className="btn btn-secondary btn-sm" onClick={() => setSelectedSlip(item)}>
@@ -245,6 +256,25 @@ export default function PayrollView({ user }) {
               <div className="payslip-total">
                 <span>Estimated Net Pay (DEMO)</span>
                 <span>{formatINR(selectedSlip.net_pay)}</span>
+              </div>
+              <div style={{ marginTop: '1rem', borderTop: '1px solid #e2e8f0', paddingTop: '0.75rem' }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#334155', marginBottom: '0.4rem' }}>
+                  Itemized LOP Deduction Reasons (by date)
+                </div>
+                {selectedSlip.deduction_reasons?.length > 0 ? (
+                  selectedSlip.deduction_reasons.map((r, idx) => (
+                    <div key={`${r.date}-${idx}`} className="payslip-row" style={{ fontSize: '0.8rem', gap: '0.75rem' }}>
+                      <span>
+                        <strong>{r.date}</strong> — {r.reason} <span style={{ color: '#64748b' }}>({r.days} day)</span>
+                      </span>
+                      <span style={{ color: '#dc2626', fontWeight: 600 }}>-{formatINR(r.amount)}</span>
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                    No attendance or unpaid leave LOP deductions for this month.
+                  </div>
+                )}
               </div>
             </div>
             <div className="toolbar" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>

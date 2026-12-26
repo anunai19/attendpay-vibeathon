@@ -4,6 +4,18 @@ import { requireAuth, requireRoles } from '../auth.js';
 
 const router = express.Router();
 
+function computeHoursWorked(checkIn, checkOut) {
+  if (!checkIn || !checkOut) return null;
+  const [ih, im] = String(checkIn).split(':').map(Number);
+  const [oh, om] = String(checkOut).split(':').map(Number);
+  if ([ih, im, oh, om].some((n) => Number.isNaN(n))) return null;
+  let diffMin = (oh * 60 + om) - (ih * 60 + im);
+  if (diffMin < 0) diffMin += 24 * 60;
+  return Math.round((diffMin / 60) * 100) / 100;
+}
+
+
+
 const MAX_SNAPSHOT_CHARS = 220_000; // ~165KB base64 JPEG thumbnail max
 
 function validateSnapshot(raw) {
@@ -180,28 +192,45 @@ router.post('/check-out', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Please check in first before checking out.' });
   }
 
+  const hoursWorked = computeHoursWorked(existing.check_in, timeStr);
+  let nextStatus = existing.status;
+  let durationNote = existing.notes || '';
+  if (hoursWorked !== null) {
+    let shiftLabel;
+    if (hoursWorked < 4) {
+      nextStatus = 'half_day';
+      shiftLabel = `Short shift: ${hoursWorked.toFixed(2)}h worked (< 4h) — Half-day LOP`;
+    } else if (hoursWorked < 7.5) {
+      shiftLabel = `Short day: ${hoursWorked.toFixed(2)}h worked (4h–7.5h) — No LOP`;
+    } else {
+      shiftLabel = `Full shift: ${hoursWorked.toFixed(2)}h worked`;
+    }
+    durationNote = existing.notes ? `${existing.notes} | ${shiftLabel}` : shiftLabel;
+  }
+
   if (snapCheck.value) {
     db.prepare(
       `UPDATE attendance
-       SET check_out = ?, verification_mode = 'camera_snapshot', check_out_snapshot = ?,
+       SET check_out = ?, status = ?, notes = ?,
+           verification_mode = 'camera_snapshot', check_out_snapshot = ?,
            check_out_lat = COALESCE(?, check_out_lat),
            check_out_lng = COALESCE(?, check_out_lng),
            check_out_accuracy = COALESCE(?, check_out_accuracy)
        WHERE id = ?`
-    ).run(timeStr, snapCheck.value, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
+    ).run(timeStr, nextStatus, durationNote, snapCheck.value, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
   } else {
     db.prepare(
       `UPDATE attendance
-       SET check_out = ?,
+       SET check_out = ?, status = ?, notes = ?,
            check_out_lat = COALESCE(?, check_out_lat),
            check_out_lng = COALESCE(?, check_out_lng),
            check_out_accuracy = COALESCE(?, check_out_accuracy)
        WHERE id = ?`
-    ).run(timeStr, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
+    ).run(timeStr, nextStatus, durationNote, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
   }
 
   const updated = db.prepare('SELECT * FROM attendance WHERE id = ?').get(existing.id);
-  return res.json({ record: updated });
+  return res.json({ record: updated, hours_worked: hoursWorked });
 });
 
 // HR / Manager can add or correct attendance entry
