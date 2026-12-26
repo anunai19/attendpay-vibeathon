@@ -161,6 +161,9 @@ export function initDatabase() {
       status TEXT NOT NULL DEFAULT 'present' CHECK(status IN ('present', 'late', 'half_day', 'absent', 'on_leave')),
       notes TEXT,
       source TEXT NOT NULL DEFAULT 'self' CHECK(source IN ('self', 'hr_manual', 'leave_sync', 'seed')),
+      verification_mode TEXT NOT NULL DEFAULT 'standard' CHECK(verification_mode IN ('standard', 'camera_snapshot')),
+      check_in_snapshot TEXT,
+      check_out_snapshot TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(employee_id, work_date)
     );
@@ -242,6 +245,21 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_leaves_emp ON leave_requests(employee_id);
     CREATE INDEX IF NOT EXISTS idx_salary_emp_date ON salary_structures(employee_id, effective_date);
   `);
+
+  // Safe migration for existing SQLite databases created before camera check-in was added
+  const migrations = [
+    "ALTER TABLE attendance ADD COLUMN verification_mode TEXT NOT NULL DEFAULT 'standard'",
+    "ALTER TABLE attendance ADD COLUMN check_in_snapshot TEXT",
+    "ALTER TABLE attendance ADD COLUMN check_out_snapshot TEXT",
+  ];
+  for (const sql of migrations) {
+    try {
+      rawDb.run(sql);
+    } catch {
+      // column already exists
+    }
+  }
+  persist();
 }
 
 function getLocalDateOffset(daysOffset = 0) {

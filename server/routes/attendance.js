@@ -4,6 +4,20 @@ import { requireAuth, requireRoles } from '../auth.js';
 
 const router = express.Router();
 
+const MAX_SNAPSHOT_CHARS = 220_000; // ~165KB base64 JPEG thumbnail max
+
+function validateSnapshot(raw) {
+  if (!raw) return { ok: true, value: null };
+  const s = String(raw);
+  if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(s)) {
+    return { ok: false, error: 'Snapshot must be a valid base64 JPEG, PNG, or WebP image data URL.' };
+  }
+  if (s.length > MAX_SNAPSHOT_CHARS) {
+    return { ok: false, error: 'Camera snapshot is too large. Please capture a compressed thumbnail.' };
+  }
+  return { ok: true, value: s };
+}
+
 router.get('/', requireAuth, (req, res) => {
   const { date, month, employee_id } = req.query;
   const conditions = [];
@@ -52,11 +66,19 @@ router.post('/check-in', requireAuth, (req, res) => {
   if (!req.user.employee_id) {
     return res.status(400).json({ error: 'No employee profile linked to this account.' });
   }
+
+  const snapCheck = validateSnapshot(req.body?.snapshot_data_url);
+  if (!snapCheck.ok) {
+    return res.status(400).json({ error: snapCheck.error });
+  }
+
+  const verificationMode = snapCheck.value ? 'camera_snapshot' : 'standard';
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const timeStr = now.toTimeString().slice(0, 5);
   const isLate = now.getHours() > 9 || (now.getHours() === 9 && now.getMinutes() > 30);
   const status = isLate ? 'late' : 'present';
+  const defaultNote = snapCheck.value ? 'Camera snapshot check-in (demo)' : 'Self check-in';
 
   const existing = db
     .prepare('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ?')
@@ -68,13 +90,32 @@ router.post('/check-in', requireAuth, (req, res) => {
 
   if (existing) {
     db.prepare(
-      "UPDATE attendance SET check_in = ?, status = ?, source = 'self', notes = ? WHERE id = ?"
-    ).run(timeStr, status, req.body?.notes || 'Self check-in', existing.id);
+      `UPDATE attendance
+       SET check_in = ?, status = ?, source = 'self', notes = ?,
+           verification_mode = ?, check_in_snapshot = ?
+       WHERE id = ?`
+    ).run(
+      timeStr,
+      status,
+      req.body?.notes || defaultNote,
+      verificationMode,
+      snapCheck.value,
+      existing.id
+    );
   } else {
     db.prepare(
-      `INSERT INTO attendance (employee_id, work_date, check_in, status, notes, source)
-       VALUES (?, ?, ?, ?, ?, 'self')`
-    ).run(req.user.employee_id, today, timeStr, status, req.body?.notes || 'Self check-in');
+      `INSERT INTO attendance
+         (employee_id, work_date, check_in, status, notes, source, verification_mode, check_in_snapshot)
+       VALUES (?, ?, ?, ?, ?, 'self', ?, ?)`
+    ).run(
+      req.user.employee_id,
+      today,
+      timeStr,
+      status,
+      req.body?.notes || defaultNote,
+      verificationMode,
+      snapCheck.value
+    );
   }
 
   const updated = db
@@ -87,6 +128,12 @@ router.post('/check-out', requireAuth, (req, res) => {
   if (!req.user.employee_id) {
     return res.status(400).json({ error: 'No employee profile linked to this account.' });
   }
+
+  const snapCheck = validateSnapshot(req.body?.snapshot_data_url);
+  if (!snapCheck.ok) {
+    return res.status(400).json({ error: snapCheck.error });
+  }
+
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const timeStr = now.toTimeString().slice(0, 5);
@@ -99,7 +146,16 @@ router.post('/check-out', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Please check in first before checking out.' });
   }
 
-  db.prepare('UPDATE attendance SET check_out = ? WHERE id = ?').run(timeStr, existing.id);
+  if (snapCheck.value) {
+    db.prepare(
+      `UPDATE attendance
+       SET check_out = ?, verification_mode = 'camera_snapshot', check_out_snapshot = ?
+       WHERE id = ?`
+    ).run(timeStr, snapCheck.value, existing.id);
+  } else {
+    db.prepare('UPDATE attendance SET check_out = ? WHERE id = ?').run(timeStr, existing.id);
+  }
+
   const updated = db.prepare('SELECT * FROM attendance WHERE id = ?').get(existing.id);
   return res.json({ record: updated });
 });

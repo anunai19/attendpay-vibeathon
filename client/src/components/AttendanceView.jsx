@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { LogIn, LogOut, Plus, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Camera, LogIn, LogOut, Plus, X, Eye, AlertTriangle } from 'lucide-react';
 import { apiRequest, getCurrentMonth } from '../api.js';
 
 export default function AttendanceView({ user }) {
@@ -12,6 +12,7 @@ export default function AttendanceView({ user }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+
   const [manualOpen, setManualOpen] = useState(false);
   const [manualForm, setManualForm] = useState({
     employee_id: '',
@@ -21,6 +22,17 @@ export default function AttendanceView({ user }) {
     status: 'present',
     notes: '',
   });
+
+  // Live WebRTC camera check-in/out state
+  const [cameraModal, setCameraModal] = useState({ open: false, mode: 'check-in' });
+  const [cameraError, setCameraError] = useState('');
+  const [cameraReady, setCameraReady] = useState(false);
+  const [submittingSnap, setSubmittingSnap] = useState(false);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+
+  // Snapshot preview modal (HR/Manager or own record)
+  const [previewRecord, setPreviewRecord] = useState(null);
 
   async function loadData() {
     setLoading(true);
@@ -48,6 +60,102 @@ export default function AttendanceView({ user }) {
     loadData();
   }, [month]);
 
+  function stopCameraStream() {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    setCameraReady(false);
+  }
+
+  useEffect(() => {
+    return () => stopCameraStream();
+  }, []);
+
+  async function openCamera(mode) {
+    setCameraError('');
+    setCameraReady(false);
+    setCameraModal({ open: true, mode });
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError('Camera is not supported in this browser. Use the standard check-in button instead.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+        setCameraReady(true);
+      }
+    } catch {
+      setCameraError('Camera permission denied or no webcam found. You can still use the standard Check-In / Check-Out button.');
+    }
+  }
+
+  function closeCamera() {
+    stopCameraStream();
+    setCameraModal({ open: false, mode: 'check-in' });
+    setCameraError('');
+  }
+
+  function captureCompressedThumbnail() {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth) return null;
+    const targetWidth = 360;
+    const targetHeight = Math.round((video.videoHeight / video.videoWidth) * targetWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+
+    // Subtle timestamp watermark on the demo verification snapshot
+    const stamp = new Date().toLocaleString('en-IN');
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.fillRect(0, targetHeight - 24, targetWidth, 24);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '11px Arial, sans-serif';
+    ctx.fillText(`DEMO SNAPSHOT • ${stamp}`, 8, targetHeight - 8);
+
+    return canvas.toDataURL('image/jpeg', 0.65);
+  }
+
+  async function handleCaptureAndSubmit() {
+    setSubmittingSnap(true);
+    setCameraError('');
+    setError('');
+    setSuccess('');
+    try {
+      const dataUrl = captureCompressedThumbnail();
+      if (!dataUrl) {
+        setCameraError('Could not capture frame yet. Please wait a second and try again.');
+        return;
+      }
+      const endpoint = cameraModal.mode === 'check-in' ? '/attendance/check-in' : '/attendance/check-out';
+      const res = await apiRequest(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ snapshot_data_url: dataUrl }),
+      });
+      closeCamera();
+      setSuccess(
+        cameraModal.mode === 'check-in'
+          ? `Camera check-in recorded at ${res.record.check_in} (${res.record.status}).`
+          : `Camera check-out recorded at ${res.record.check_out}.`
+      );
+      await loadData();
+    } catch (err) {
+      setCameraError(err.message);
+    } finally {
+      setSubmittingSnap(false);
+    }
+  }
+
   async function handleCheckIn() {
     setError('');
     setSuccess('');
@@ -64,7 +172,7 @@ export default function AttendanceView({ user }) {
     setError('');
     setSuccess('');
     try {
-      const res = await apiRequest('/attendance/check-out', { method: 'POST' });
+      const res = await apiRequest('/attendance/check-out', { method: 'POST', body: JSON.stringify({}) });
       setSuccess(`Checked out at ${res.record.check_out}.`);
       await loadData();
     } catch (err) {
@@ -105,13 +213,23 @@ export default function AttendanceView({ user }) {
           </div>
           <div className="toolbar">
             {!myToday?.check_in ? (
-              <button className="btn btn-success" onClick={handleCheckIn}>
-                <LogIn size={16} /> Check In Now
-              </button>
+              <>
+                <button className="btn btn-primary" onClick={() => openCamera('check-in')}>
+                  <Camera size={16} /> Camera Check-In
+                </button>
+                <button className="btn btn-success" onClick={handleCheckIn}>
+                  <LogIn size={16} /> Standard Check-In
+                </button>
+              </>
             ) : !myToday?.check_out ? (
-              <button className="btn btn-primary" onClick={handleCheckOut}>
-                <LogOut size={16} /> Check Out ({myToday.check_in})
-              </button>
+              <>
+                <button className="btn btn-primary" onClick={() => openCamera('check-out')}>
+                  <Camera size={16} /> Camera Check-Out
+                </button>
+                <button className="btn btn-secondary" onClick={handleCheckOut}>
+                  <LogOut size={16} /> Standard Check-Out ({myToday.check_in})
+                </button>
+              </>
             ) : (
               <span className="badge badge-success" style={{ padding: '0.5rem 0.9rem', fontSize: '0.82rem' }}>
                 Shift Completed: {myToday.check_in} – {myToday.check_out}
@@ -123,6 +241,12 @@ export default function AttendanceView({ user }) {
               </button>
             )}
           </div>
+        </div>
+        <div className="banner banner-info" style={{ marginBottom: '0.75rem', fontSize: '0.78rem' }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            <Camera size={14} />
+            <strong>Demo Camera Verification:</strong> Captures a timestamped low-res snapshot only — no biometric facial recognition or face matching is performed.
+          </span>
         </div>
         {error && <div className="banner banner-error">{error}</div>}
         {success && <div className="banner banner-success">{success}</div>}
@@ -158,31 +282,186 @@ export default function AttendanceView({ user }) {
                   <th>Check In</th>
                   <th>Check Out</th>
                   <th>Status</th>
+                  <th>Verification</th>
                   <th>Source</th>
                   <th>Notes</th>
                 </tr>
               </thead>
               <tbody>
-                {records.map((r) => (
-                  <tr key={r.id}>
-                    <td><strong>{r.work_date}</strong></td>
-                    <td>
-                      <div>{r.full_name}</div>
-                      <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{r.employee_code}</div>
-                    </td>
-                    <td>{r.check_in || '—'}</td>
-                    <td>{r.check_out || '—'}</td>
-                    <td><span className={badgeClass(r.status)}>{r.status.replace('_', ' ')}</span></td>
-                    <td><span className="badge badge-neutral">{r.source.replace('_', ' ')}</span></td>
-                    <td>{r.notes || '—'}</td>
-                  </tr>
-                ))}
+                {records.map((r) => {
+                  const hasSnap = Boolean(r.check_in_snapshot || r.check_out_snapshot);
+                  return (
+                    <tr key={r.id}>
+                      <td><strong>{r.work_date}</strong></td>
+                      <td>
+                        <div>{r.full_name}</div>
+                        <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{r.employee_code}</div>
+                      </td>
+                      <td>{r.check_in || '—'}</td>
+                      <td>{r.check_out || '—'}</td>
+                      <td><span className={badgeClass(r.status)}>{r.status.replace('_', ' ')}</span></td>
+                      <td>
+                        {hasSnap ? (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setPreviewRecord(r)}
+                            title="Preview demo verification snapshot"
+                          >
+                            <Eye size={13} /> Camera
+                          </button>
+                        ) : (
+                          <span className="badge badge-neutral">Standard</span>
+                        )}
+                      </td>
+                      <td><span className="badge badge-neutral">{r.source.replace('_', ' ')}</span></td>
+                      <td>{r.notes || '—'}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
 
+      {/* Live WebRTC Camera Modal */}
+      {cameraModal.open && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal" style={{ maxWidth: 480 }}>
+            <div className="modal-header">
+              <h3 className="card-title" style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <Camera size={18} color="#4f46e5" />
+                {cameraModal.mode === 'check-in' ? 'Camera Check-In' : 'Camera Check-Out'}
+              </h3>
+              <button className="btn btn-secondary btn-sm" onClick={closeCamera}><X size={16} /></button>
+            </div>
+
+            <div className="banner banner-demo" style={{ marginBottom: '0.85rem', fontSize: '0.78rem' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <AlertTriangle size={14} />
+                Demo verification snapshot only — no biometric face matching stored.
+              </span>
+            </div>
+
+            <div
+              style={{
+                position: 'relative',
+                background: '#0f172a',
+                borderRadius: 12,
+                overflow: 'hidden',
+                aspectRatio: '4 / 3',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: '0.9rem',
+              }}
+            >
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                style={{ width: '100%', height: '100%', objectFit: 'cover', display: cameraReady ? 'block' : 'none' }}
+              />
+              {cameraReady && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: '12% 20%',
+                    border: '2px dashed rgba(255,255,255,0.75)',
+                    borderRadius: 16,
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+              {!cameraReady && !cameraError && (
+                <span style={{ color: '#cbd5e1', fontSize: '0.88rem' }}>Requesting camera access...</span>
+              )}
+              {cameraError && (
+                <span style={{ color: '#fca5a5', fontSize: '0.84rem', padding: '1rem', textAlign: 'center' }}>
+                  {cameraError}
+                </span>
+              )}
+            </div>
+
+            <div className="toolbar" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn btn-secondary" onClick={closeCamera}>Cancel</button>
+              {cameraError && (
+                <button
+                  className="btn btn-success"
+                  onClick={() => {
+                    const mode = cameraModal.mode;
+                    closeCamera();
+                    if (mode === 'check-in') handleCheckIn();
+                    else handleCheckOut();
+                  }}
+                >
+                  Use Standard {cameraModal.mode === 'check-in' ? 'Check-In' : 'Check-Out'}
+                </button>
+              )}
+              <button
+                className="btn btn-primary"
+                disabled={!cameraReady || submittingSnap}
+                onClick={handleCaptureAndSubmit}
+              >
+                <Camera size={16} />
+                {submittingSnap
+                  ? 'Saving...'
+                  : cameraModal.mode === 'check-in'
+                    ? 'Capture & Check In'
+                    : 'Capture & Check Out'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Snapshot Preview Modal */}
+      {previewRecord && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal" style={{ maxWidth: 520 }}>
+            <div className="modal-header">
+              <h3 className="card-title">
+                Verification Snapshot — {previewRecord.full_name} ({previewRecord.work_date})
+              </h3>
+              <button className="btn btn-secondary btn-sm" onClick={() => setPreviewRecord(null)}><X size={16} /></button>
+            </div>
+            <div className="banner banner-demo" style={{ marginBottom: '0.85rem', fontSize: '0.78rem' }}>
+              DEMO SNAPSHOT ONLY — Timestamped attendance proof; no biometric face matching performed.
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {previewRecord.check_in_snapshot && (
+                <div>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: '0.35rem', color: '#475569' }}>
+                    Check-In Snapshot ({previewRecord.check_in || '—'})
+                  </div>
+                  <img
+                    src={previewRecord.check_in_snapshot}
+                    alt="Check-in verification snapshot"
+                    style={{ width: '100%', borderRadius: 10, border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+              )}
+              {previewRecord.check_out_snapshot && (
+                <div>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: '0.35rem', color: '#475569' }}>
+                    Check-Out Snapshot ({previewRecord.check_out || '—'})
+                  </div>
+                  <img
+                    src={previewRecord.check_out_snapshot}
+                    alt="Check-out verification snapshot"
+                    style={{ width: '100%', borderRadius: 10, border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+              )}
+            </div>
+            <div className="toolbar" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>
+              <button className="btn btn-secondary" onClick={() => setPreviewRecord(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Entry Modal */}
       {manualOpen && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal">
