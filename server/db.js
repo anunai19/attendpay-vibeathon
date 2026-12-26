@@ -1,5 +1,6 @@
-import Database from 'better-sqlite3';
+import initSqlJs from 'sql.js';
 import bcrypt from 'bcryptjs';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -8,9 +9,108 @@ const dbPath = process.env.DATABASE_PATH
   ? path.resolve(process.cwd(), process.env.DATABASE_PATH)
   : path.join(__dirname, 'attendpay.db');
 
-export const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+const SQL = await initSqlJs();
+const existingBuffer = fs.existsSync(dbPath) ? fs.readFileSync(dbPath) : null;
+const rawDb = existingBuffer ? new SQL.Database(existingBuffer) : new SQL.Database();
+rawDb.run('PRAGMA foreign_keys = ON;');
+
+let inTransaction = false;
+
+function persist() {
+  if (inTransaction) return;
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const data = rawDb.export();
+  fs.writeFileSync(dbPath, Buffer.from(data));
+}
+
+function normalizeParams(params) {
+  return params.map((p) => (p === undefined ? null : p));
+}
+
+// Synchronous adapter matching the better-sqlite3 API on top of pure-WASM sql.js
+// (zero C++ build tools required; works on Node 18-26 across Windows/macOS/Linux)
+export const db = {
+  pragma(stmt) {
+    if (String(stmt).toLowerCase().includes('foreign_keys')) {
+      rawDb.run(`PRAGMA ${stmt};`);
+    }
+  },
+
+  exec(sql) {
+    rawDb.run(sql);
+    persist();
+  },
+
+  prepare(sql) {
+    return {
+      run(...params) {
+        const stmt = rawDb.prepare(sql);
+        try {
+          stmt.bind(normalizeParams(params));
+          stmt.step();
+          const changes = rawDb.getRowsModified();
+          const row = rawDb.exec('SELECT last_insert_rowid() AS id');
+          const lastInsertRowid = row?.[0]?.values?.[0]?.[0] ?? 0;
+          return { changes, lastInsertRowid };
+        } finally {
+          stmt.free();
+          persist();
+        }
+      },
+
+      get(...params) {
+        const stmt = rawDb.prepare(sql);
+        try {
+          stmt.bind(normalizeParams(params));
+          if (stmt.step()) {
+            return stmt.getAsObject();
+          }
+          return undefined;
+        } finally {
+          stmt.free();
+        }
+      },
+
+      all(...params) {
+        const stmt = rawDb.prepare(sql);
+        const rows = [];
+        try {
+          stmt.bind(normalizeParams(params));
+          while (stmt.step()) {
+            rows.push(stmt.getAsObject());
+          }
+          return rows;
+        } finally {
+          stmt.free();
+        }
+      },
+    };
+  },
+
+  transaction(fn) {
+    return (...args) => {
+      if (inTransaction) return fn(...args);
+      inTransaction = true;
+      rawDb.run('BEGIN TRANSACTION;');
+      try {
+        const result = fn(...args);
+        rawDb.run('COMMIT;');
+        inTransaction = false;
+        persist();
+        return result;
+      } catch (err) {
+        try {
+          rawDb.run('ROLLBACK;');
+        } catch {
+          // ignore rollback error
+        }
+        inTransaction = false;
+        throw err;
+      }
+    };
+  },
+};
 
 export function initDatabase() {
   db.exec(`
@@ -156,7 +256,7 @@ export function seedDemoData({ force = false } = {}) {
 
   const tx = db.transaction(() => {
     if (force) {
-      db.exec(`
+      rawDb.run(`
         DELETE FROM payslips;
         DELETE FROM payroll_runs;
         DELETE FROM salary_structures;
@@ -277,13 +377,10 @@ export function seedDemoData({ force = false } = {}) {
     for (let offset = -9; offset <= 0; offset++) {
       const dateStr = getLocalDateOffset(offset);
       const dayOfWeek = new Date(dateStr + 'T12:00:00Z').getUTCDay();
-      if (dayOfWeek === 0 || dayOfWeek === 6) continue; // skip weekends
+      if (dayOfWeek === 0 || dayOfWeek === 6) continue;
 
       allEmps.forEach((emp, idx) => {
-        if (offset === 0 && emp.employee_code === 'EMP-1004') {
-          // Leave Rohan unchecked-in today so live check-in demo works immediately!
-          return;
-        }
+        if (offset === 0 && emp.employee_code === 'EMP-1004') return;
         if (emp.employee_code === 'EMP-1008' && offset >= -1) {
           insertAtt.run(emp.id, dateStr, null, null, 'on_leave', 'Approved Casual Leave');
           return;
@@ -302,7 +399,6 @@ export function seedDemoData({ force = false } = {}) {
       });
     }
 
-    // Seed leave requests covering pending, approved, and rejected states
     const insertLeave = db.prepare(`
       INSERT INTO leave_requests
         (employee_id, leave_type_id, start_date, end_date, total_days, reason, status, approver_id, approver_comment, decided_at)
