@@ -164,6 +164,12 @@ export function initDatabase() {
       verification_mode TEXT NOT NULL DEFAULT 'standard' CHECK(verification_mode IN ('standard', 'camera_snapshot')),
       check_in_snapshot TEXT,
       check_out_snapshot TEXT,
+      check_in_lat REAL,
+      check_in_lng REAL,
+      check_in_accuracy REAL,
+      check_out_lat REAL,
+      check_out_lng REAL,
+      check_out_accuracy REAL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(employee_id, work_date)
     );
@@ -251,6 +257,12 @@ export function initDatabase() {
     "ALTER TABLE attendance ADD COLUMN verification_mode TEXT NOT NULL DEFAULT 'standard'",
     "ALTER TABLE attendance ADD COLUMN check_in_snapshot TEXT",
     "ALTER TABLE attendance ADD COLUMN check_out_snapshot TEXT",
+    "ALTER TABLE attendance ADD COLUMN check_in_lat REAL",
+    "ALTER TABLE attendance ADD COLUMN check_in_lng REAL",
+    "ALTER TABLE attendance ADD COLUMN check_in_accuracy REAL",
+    "ALTER TABLE attendance ADD COLUMN check_out_lat REAL",
+    "ALTER TABLE attendance ADD COLUMN check_out_lng REAL",
+    "ALTER TABLE attendance ADD COLUMN check_out_accuracy REAL",
   ];
   for (const sql of migrations) {
     try {

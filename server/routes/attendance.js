@@ -18,6 +18,28 @@ function validateSnapshot(raw) {
   return { ok: true, value: s };
 }
 
+function validateLocation(raw) {
+  if (!raw || typeof raw !== 'object') return { ok: true, value: null };
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  const accuracy = raw.accuracy !== undefined && raw.accuracy !== null ? Number(raw.accuracy) : null;
+
+  if (Number.isNaN(lat) || lat < -90 || lat > 90 || Number.isNaN(lng) || lng < -180 || lng > 180) {
+    return { ok: false, error: 'Invalid geolocation coordinates. Latitude must be -90..90 and longitude -180..180.' };
+  }
+  if (accuracy !== null && (Number.isNaN(accuracy) || accuracy < 0)) {
+    return { ok: false, error: 'Location accuracy must be a non-negative number (meters).' };
+  }
+  return {
+    ok: true,
+    value: {
+      lat: Math.round(lat * 1e6) / 1e6,
+      lng: Math.round(lng * 1e6) / 1e6,
+      accuracy: accuracy !== null ? Math.round(accuracy * 10) / 10 : null,
+    },
+  };
+}
+
 router.get('/', requireAuth, (req, res) => {
   const { date, month, employee_id } = req.query;
   const conditions = [];
@@ -68,11 +90,13 @@ router.post('/check-in', requireAuth, (req, res) => {
   }
 
   const snapCheck = validateSnapshot(req.body?.snapshot_data_url);
-  if (!snapCheck.ok) {
-    return res.status(400).json({ error: snapCheck.error });
-  }
+  if (!snapCheck.ok) return res.status(400).json({ error: snapCheck.error });
+
+  const locCheck = validateLocation(req.body?.location);
+  if (!locCheck.ok) return res.status(400).json({ error: locCheck.error });
 
   const verificationMode = snapCheck.value ? 'camera_snapshot' : 'standard';
+  const loc = locCheck.value;
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const timeStr = now.toTimeString().slice(0, 5);
@@ -92,7 +116,8 @@ router.post('/check-in', requireAuth, (req, res) => {
     db.prepare(
       `UPDATE attendance
        SET check_in = ?, status = ?, source = 'self', notes = ?,
-           verification_mode = ?, check_in_snapshot = ?
+           verification_mode = ?, check_in_snapshot = ?,
+           check_in_lat = ?, check_in_lng = ?, check_in_accuracy = ?
        WHERE id = ?`
     ).run(
       timeStr,
@@ -100,13 +125,17 @@ router.post('/check-in', requireAuth, (req, res) => {
       req.body?.notes || defaultNote,
       verificationMode,
       snapCheck.value,
+      loc?.lat ?? null,
+      loc?.lng ?? null,
+      loc?.accuracy ?? null,
       existing.id
     );
   } else {
     db.prepare(
       `INSERT INTO attendance
-         (employee_id, work_date, check_in, status, notes, source, verification_mode, check_in_snapshot)
-       VALUES (?, ?, ?, ?, ?, 'self', ?, ?)`
+         (employee_id, work_date, check_in, status, notes, source, verification_mode, check_in_snapshot,
+          check_in_lat, check_in_lng, check_in_accuracy)
+       VALUES (?, ?, ?, ?, ?, 'self', ?, ?, ?, ?, ?)`
     ).run(
       req.user.employee_id,
       today,
@@ -114,7 +143,10 @@ router.post('/check-in', requireAuth, (req, res) => {
       status,
       req.body?.notes || defaultNote,
       verificationMode,
-      snapCheck.value
+      snapCheck.value,
+      loc?.lat ?? null,
+      loc?.lng ?? null,
+      loc?.accuracy ?? null
     );
   }
 
@@ -130,10 +162,12 @@ router.post('/check-out', requireAuth, (req, res) => {
   }
 
   const snapCheck = validateSnapshot(req.body?.snapshot_data_url);
-  if (!snapCheck.ok) {
-    return res.status(400).json({ error: snapCheck.error });
-  }
+  if (!snapCheck.ok) return res.status(400).json({ error: snapCheck.error });
 
+  const locCheck = validateLocation(req.body?.location);
+  if (!locCheck.ok) return res.status(400).json({ error: locCheck.error });
+
+  const loc = locCheck.value;
   const now = new Date();
   const today = now.toISOString().slice(0, 10);
   const timeStr = now.toTimeString().slice(0, 5);
@@ -149,11 +183,21 @@ router.post('/check-out', requireAuth, (req, res) => {
   if (snapCheck.value) {
     db.prepare(
       `UPDATE attendance
-       SET check_out = ?, verification_mode = 'camera_snapshot', check_out_snapshot = ?
+       SET check_out = ?, verification_mode = 'camera_snapshot', check_out_snapshot = ?,
+           check_out_lat = COALESCE(?, check_out_lat),
+           check_out_lng = COALESCE(?, check_out_lng),
+           check_out_accuracy = COALESCE(?, check_out_accuracy)
        WHERE id = ?`
-    ).run(timeStr, snapCheck.value, existing.id);
+    ).run(timeStr, snapCheck.value, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
   } else {
-    db.prepare('UPDATE attendance SET check_out = ? WHERE id = ?').run(timeStr, existing.id);
+    db.prepare(
+      `UPDATE attendance
+       SET check_out = ?,
+           check_out_lat = COALESCE(?, check_out_lat),
+           check_out_lng = COALESCE(?, check_out_lng),
+           check_out_accuracy = COALESCE(?, check_out_accuracy)
+       WHERE id = ?`
+    ).run(timeStr, loc?.lat ?? null, loc?.lng ?? null, loc?.accuracy ?? null, existing.id);
   }
 
   const updated = db.prepare('SELECT * FROM attendance WHERE id = ?').get(existing.id);

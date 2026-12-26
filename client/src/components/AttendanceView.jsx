@@ -1,6 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, LogIn, LogOut, Plus, X, Eye, AlertTriangle } from 'lucide-react';
+import { Camera, MapPin, LogIn, LogOut, Plus, X, Eye, AlertTriangle } from 'lucide-react';
 import { apiRequest, getCurrentMonth } from '../api.js';
+
+function getOptionalBrowserLocation() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) {
+      return resolve({ location: null, note: 'Geolocation unavailable' });
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        resolve({
+          location: {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            accuracy: pos.coords.accuracy,
+          },
+          note: `GPS attached (±${Math.round(pos.coords.accuracy)}m)`,
+        }),
+      () => resolve({ location: null, note: 'Location skipped/denied' }),
+      { enableHighAccuracy: false, timeout: 5000, maximumAge: 60000 }
+    );
+  });
+}
 
 export default function AttendanceView({ user }) {
   const canManual = ['hr', 'manager'].includes(user.role);
@@ -12,6 +33,7 @@ export default function AttendanceView({ user }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [includeLocation, setIncludeLocation] = useState(true);
 
   const [manualOpen, setManualOpen] = useState(false);
   const [manualForm, setManualForm] = useState({
@@ -31,7 +53,7 @@ export default function AttendanceView({ user }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
-  // Snapshot preview modal (HR/Manager or own record)
+  // Snapshot / location proof preview modal
   const [previewRecord, setPreviewRecord] = useState(null);
 
   async function loadData() {
@@ -115,7 +137,6 @@ export default function AttendanceView({ user }) {
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
 
-    // Subtle timestamp watermark on the demo verification snapshot
     const stamp = new Date().toLocaleString('en-IN');
     ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
     ctx.fillRect(0, targetHeight - 24, targetWidth, 24);
@@ -137,16 +158,20 @@ export default function AttendanceView({ user }) {
         setCameraError('Could not capture frame yet. Please wait a second and try again.');
         return;
       }
+      const locRes = includeLocation ? await getOptionalBrowserLocation() : { location: null, note: 'Location off' };
       const endpoint = cameraModal.mode === 'check-in' ? '/attendance/check-in' : '/attendance/check-out';
       const res = await apiRequest(endpoint, {
         method: 'POST',
-        body: JSON.stringify({ snapshot_data_url: dataUrl }),
+        body: JSON.stringify({
+          snapshot_data_url: dataUrl,
+          location: locRes.location,
+        }),
       });
       closeCamera();
       setSuccess(
         cameraModal.mode === 'check-in'
-          ? `Camera check-in recorded at ${res.record.check_in} (${res.record.status}).`
-          : `Camera check-out recorded at ${res.record.check_out}.`
+          ? `Camera check-in recorded at ${res.record.check_in} (${res.record.status}) • ${locRes.note}.`
+          : `Camera check-out recorded at ${res.record.check_out} • ${locRes.note}.`
       );
       await loadData();
     } catch (err) {
@@ -160,8 +185,12 @@ export default function AttendanceView({ user }) {
     setError('');
     setSuccess('');
     try {
-      const res = await apiRequest('/attendance/check-in', { method: 'POST', body: JSON.stringify({}) });
-      setSuccess(`Checked in at ${res.record.check_in} (${res.record.status}).`);
+      const locRes = includeLocation ? await getOptionalBrowserLocation() : { location: null, note: 'Location off' };
+      const res = await apiRequest('/attendance/check-in', {
+        method: 'POST',
+        body: JSON.stringify({ location: locRes.location }),
+      });
+      setSuccess(`Checked in at ${res.record.check_in} (${res.record.status}) • ${locRes.note}.`);
       await loadData();
     } catch (err) {
       setError(err.message);
@@ -172,8 +201,12 @@ export default function AttendanceView({ user }) {
     setError('');
     setSuccess('');
     try {
-      const res = await apiRequest('/attendance/check-out', { method: 'POST', body: JSON.stringify({}) });
-      setSuccess(`Checked out at ${res.record.check_out}.`);
+      const locRes = includeLocation ? await getOptionalBrowserLocation() : { location: null, note: 'Location off' };
+      const res = await apiRequest('/attendance/check-out', {
+        method: 'POST',
+        body: JSON.stringify({ location: locRes.location }),
+      });
+      setSuccess(`Checked out at ${res.record.check_out} • ${locRes.note}.`);
       await loadData();
     } catch (err) {
       setError(err.message);
@@ -212,6 +245,25 @@ export default function AttendanceView({ user }) {
             <p className="page-subtitle">Today: {today || new Date().toISOString().slice(0, 10)}</p>
           </div>
           <div className="toolbar">
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                fontSize: '0.8rem',
+                fontWeight: 600,
+                color: '#475569',
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={includeLocation}
+                onChange={(e) => setIncludeLocation(e.target.checked)}
+              />
+              <MapPin size={14} color="#4f46e5" /> Attach Demo GPS
+            </label>
+
             {!myToday?.check_in ? (
               <>
                 <button className="btn btn-primary" onClick={() => openCamera('check-in')}>
@@ -245,7 +297,7 @@ export default function AttendanceView({ user }) {
         <div className="banner banner-info" style={{ marginBottom: '0.75rem', fontSize: '0.78rem' }}>
           <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <Camera size={14} />
-            <strong>Demo Camera Verification:</strong> Captures a timestamped low-res snapshot only — no biometric facial recognition or face matching is performed.
+            <strong>Demo Verification Proof:</strong> Camera stores a low-res snapshot (no biometric face matching). Optional GPS stores approximate browser latitude, longitude &amp; accuracy as demo location proof only.
           </span>
         </div>
         {error && <div className="banner banner-error">{error}</div>}
@@ -290,6 +342,9 @@ export default function AttendanceView({ user }) {
               <tbody>
                 {records.map((r) => {
                   const hasSnap = Boolean(r.check_in_snapshot || r.check_out_snapshot);
+                  const hasLoc =
+                    (r.check_in_lat !== null && r.check_in_lat !== undefined) ||
+                    (r.check_out_lat !== null && r.check_out_lat !== undefined);
                   return (
                     <tr key={r.id}>
                       <td><strong>{r.work_date}</strong></td>
@@ -301,13 +356,13 @@ export default function AttendanceView({ user }) {
                       <td>{r.check_out || '—'}</td>
                       <td><span className={badgeClass(r.status)}>{r.status.replace('_', ' ')}</span></td>
                       <td>
-                        {hasSnap ? (
+                        {hasSnap || hasLoc ? (
                           <button
                             className="btn btn-secondary btn-sm"
                             onClick={() => setPreviewRecord(r)}
-                            title="Preview demo verification snapshot"
+                            title="Preview demo verification proof"
                           >
-                            <Eye size={13} /> Camera
+                            <Eye size={13} /> {hasSnap && hasLoc ? 'Photo + GPS' : hasSnap ? 'Camera' : 'GPS'}
                           </button>
                         ) : (
                           <span className="badge badge-neutral">Standard</span>
@@ -339,7 +394,7 @@ export default function AttendanceView({ user }) {
             <div className="banner banner-demo" style={{ marginBottom: '0.85rem', fontSize: '0.78rem' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <AlertTriangle size={14} />
-                Demo verification snapshot only — no biometric face matching stored.
+                Demo verification snapshot {includeLocation ? '+ optional GPS proof' : ''} only — no biometric face matching stored.
               </span>
             </div>
 
@@ -415,20 +470,60 @@ export default function AttendanceView({ user }) {
         </div>
       )}
 
-      {/* Snapshot Preview Modal */}
+      {/* Snapshot & Location Preview Modal */}
       {previewRecord && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal" style={{ maxWidth: 520 }}>
             <div className="modal-header">
               <h3 className="card-title">
-                Verification Snapshot — {previewRecord.full_name} ({previewRecord.work_date})
+                Verification Proof — {previewRecord.full_name} ({previewRecord.work_date})
               </h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setPreviewRecord(null)}><X size={16} /></button>
             </div>
             <div className="banner banner-demo" style={{ marginBottom: '0.85rem', fontSize: '0.78rem' }}>
-              DEMO SNAPSHOT ONLY — Timestamped attendance proof; no biometric face matching performed.
+              DEMO PROOF ONLY — Timestamped snapshot &amp; approximate browser geolocation; no biometric matching or geofence enforcement.
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {previewRecord.check_in_lat !== null && previewRecord.check_in_lat !== undefined && (
+                <div className="payslip-box" style={{ padding: '0.75rem 0.9rem' }}>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#475569', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                    <MapPin size={14} color="#4f46e5" /> Check-In Demo Location ({previewRecord.check_in || '—'})
+                  </div>
+                  <div style={{ fontSize: '0.84rem', marginTop: '0.25rem' }}>
+                    Lat: <strong>{previewRecord.check_in_lat}</strong>, Lng: <strong>{previewRecord.check_in_lng}</strong>
+                    {previewRecord.check_in_accuracy !== null ? ` • ±${previewRecord.check_in_accuracy}m` : ''}
+                  </div>
+                  <a
+                    href={`https://www.google.com/maps?q=${previewRecord.check_in_lat},${previewRecord.check_in_lng}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: '0.78rem', color: '#4f46e5', fontWeight: 600 }}
+                  >
+                    Open in Google Maps
+                  </a>
+                </div>
+              )}
+
+              {previewRecord.check_out_lat !== null && previewRecord.check_out_lat !== undefined && (
+                <div className="payslip-box" style={{ padding: '0.75rem 0.9rem' }}>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#475569', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                    <MapPin size={14} color="#059669" /> Check-Out Demo Location ({previewRecord.check_out || '—'})
+                  </div>
+                  <div style={{ fontSize: '0.84rem', marginTop: '0.25rem' }}>
+                    Lat: <strong>{previewRecord.check_out_lat}</strong>, Lng: <strong>{previewRecord.check_out_lng}</strong>
+                    {previewRecord.check_out_accuracy !== null ? ` • ±${previewRecord.check_out_accuracy}m` : ''}
+                  </div>
+                  <a
+                    href={`https://www.google.com/maps?q=${previewRecord.check_out_lat},${previewRecord.check_out_lng}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: '0.78rem', color: '#059669', fontWeight: 600 }}
+                  >
+                    Open in Google Maps
+                  </a>
+                </div>
+              )}
+
               {previewRecord.check_in_snapshot && (
                 <div>
                   <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: '0.35rem', color: '#475569' }}>
