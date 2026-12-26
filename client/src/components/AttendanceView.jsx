@@ -5,7 +5,7 @@ import { apiRequest, getCurrentMonth } from '../api.js';
 function getOptionalBrowserLocation() {
   return new Promise((resolve) => {
     if (!navigator.geolocation) {
-      return resolve({ location: null, note: 'Geolocation unavailable' });
+      return resolve({ location: null, note: 'Geolocation not supported by browser' });
     }
     navigator.geolocation.getCurrentPosition(
       (pos) =>
@@ -15,10 +15,18 @@ function getOptionalBrowserLocation() {
             lng: pos.coords.longitude,
             accuracy: pos.coords.accuracy,
           },
-          note: `GPS attached (±${Math.round(pos.coords.accuracy)}m)`,
+          note: `GPS attached: ${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)} (±${Math.round(pos.coords.accuracy)}m)`,
         }),
-      () => resolve({ location: null, note: 'Location skipped/denied' }),
-      { enableHighAccuracy: false, timeout: 5000, maximumAge: 60000 }
+      (err) => {
+        const reason =
+          err?.code === 1
+            ? 'Location permission denied in browser'
+            : err?.code === 2
+              ? 'Location unavailable (check Windows Location ON)'
+              : 'Location lookup timed out';
+        resolve({ location: null, note: reason });
+      },
+      { enableHighAccuracy: false, timeout: 12000, maximumAge: 120000 }
     );
   });
 }
@@ -52,6 +60,7 @@ export default function AttendanceView({ user }) {
   const [submittingSnap, setSubmittingSnap] = useState(false);
   const [cameraDevices, setCameraDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [liveLoc, setLiveLoc] = useState({ status: 'idle', location: null, note: '' });
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
@@ -150,8 +159,23 @@ export default function AttendanceView({ user }) {
     }
   }
 
+  async function refreshModalLocation() {
+    if (!includeLocation) {
+      setLiveLoc({ status: 'off', location: null, note: 'Location attachment turned off' });
+      return;
+    }
+    setLiveLoc({ status: 'loading', location: null, note: 'Detecting live location...' });
+    const res = await getOptionalBrowserLocation();
+    if (res.location) {
+      setLiveLoc({ status: 'ready', location: res.location, note: res.note });
+    } else {
+      setLiveLoc({ status: 'unavailable', location: null, note: res.note });
+    }
+  }
+
   async function openCamera(mode) {
     setCameraModal({ open: true, mode });
+    refreshModalLocation();
     await startCameraStream('');
   }
 
@@ -193,7 +217,9 @@ export default function AttendanceView({ user }) {
         setCameraError('Could not capture frame yet. Please wait a second and try again.');
         return;
       }
-      const locRes = includeLocation ? await getOptionalBrowserLocation() : { location: null, note: 'Location off' };
+      const locRes = includeLocation
+        ? (liveLoc.location ? { location: liveLoc.location, note: liveLoc.note } : await getOptionalBrowserLocation())
+        : { location: null, note: 'Location off' };
       const endpoint = cameraModal.mode === 'check-in' ? '/attendance/check-in' : '/attendance/check-out';
       const res = await apiRequest(endpoint, {
         method: 'POST',
@@ -369,6 +395,7 @@ export default function AttendanceView({ user }) {
                   <th>Check In</th>
                   <th>Check Out</th>
                   <th>Status</th>
+                  <th>Location</th>
                   <th>Verification</th>
                   <th>Source</th>
                   <th>Notes</th>
@@ -390,6 +417,29 @@ export default function AttendanceView({ user }) {
                       <td>{r.check_in || '—'}</td>
                       <td>{r.check_out || '—'}</td>
                       <td><span className={badgeClass(r.status)}>{r.status.replace('_', ' ')}</span></td>
+                      <td style={{ fontSize: '0.78rem', minWidth: 135 }}>
+                        {hasLoc ? (
+                          <div>
+                            <div style={{ fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                              <MapPin size={12} color="#059669" />
+                              {(r.check_in_lat ?? r.check_out_lat).toFixed(4)}, {(r.check_in_lng ?? r.check_out_lng).toFixed(4)}
+                            </div>
+                            <a
+                              href={`https://www.google.com/maps?q=${r.check_in_lat ?? r.check_out_lat},${r.check_in_lng ?? r.check_out_lng}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ color: '#4f46e5', fontWeight: 600, fontSize: '0.72rem' }}
+                            >
+                              View on Map
+                              {(r.check_in_accuracy ?? r.check_out_accuracy) !== null
+                                ? ` (±${Math.round(r.check_in_accuracy ?? r.check_out_accuracy)}m)`
+                                : ''}
+                            </a>
+                          </div>
+                        ) : (
+                          <span style={{ color: '#94a3b8' }}>Not recorded</span>
+                        )}
+                      </td>
                       <td>
                         {hasSnap || hasLoc ? (
                           <button
@@ -426,11 +476,55 @@ export default function AttendanceView({ user }) {
               <button className="btn btn-secondary btn-sm" onClick={closeCamera}><X size={16} /></button>
             </div>
 
-            <div className="banner banner-demo" style={{ marginBottom: '0.85rem', fontSize: '0.78rem' }}>
+            <div className="banner banner-demo" style={{ marginBottom: '0.7rem', fontSize: '0.78rem' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <AlertTriangle size={14} />
                 Demo verification snapshot {includeLocation ? '+ optional GPS proof' : ''} only — no biometric face matching stored.
               </span>
+            </div>
+
+            <div
+              className="payslip-box"
+              style={{
+                padding: '0.6rem 0.85rem',
+                marginBottom: '0.7rem',
+                background: '#f8fafc',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.6rem',
+                flexWrap: 'wrap',
+                fontSize: '0.8rem',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600, color: '#0f172a' }}>
+                <MapPin size={14} color={liveLoc.location ? '#059669' : '#4f46e5'} />
+                {liveLoc.status === 'loading' && 'Detecting live location...'}
+                {liveLoc.status === 'ready' && liveLoc.location && (
+                  <>
+                    {liveLoc.location.lat.toFixed(5)}, {liveLoc.location.lng.toFixed(5)}
+                    <span style={{ color: '#64748b', fontWeight: 500 }}>
+                      (±{Math.round(liveLoc.location.accuracy)}m)
+                    </span>
+                  </>
+                )}
+                {liveLoc.status === 'unavailable' && (
+                  <span style={{ color: '#64748b' }}>{liveLoc.note} (optional)</span>
+                )}
+                {liveLoc.status === 'off' && (
+                  <span style={{ color: '#64748b' }}>GPS proof disabled</span>
+                )}
+              </span>
+              {liveLoc.location && (
+                <a
+                  href={`https://www.google.com/maps?q=${liveLoc.location.lat},${liveLoc.location.lng}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: '#4f46e5', fontWeight: 600, fontSize: '0.76rem' }}
+                >
+                  Open Map
+                </a>
+              )}
             </div>
 
             {cameraDevices.length > 1 && (
